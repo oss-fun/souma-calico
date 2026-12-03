@@ -896,7 +896,7 @@ func (d *InternalDataplane) setUpIpfwNormal() {
 	natIface := d.config.RulesConfig.IpfwNATOutgoingInterfaceFilter
 	rules.StaticNATConfig(natIface)
 
-	if err := setUpIptablesCompatible(natIface); err != nil {
+	if err := setUpIptablesCompatible(natIface, d.config.RulesConfig.IpfwTagUntracked); err != nil {
 		log.WithError(err).Panic("setUpIptablesCompatible failed")
 	}
 
@@ -1049,7 +1049,8 @@ const (
 
 // setUpIptablesCompatible は振り分けのルールを入れる。
 // natIface は外向きインターフェース名（逆変換を受信時のこの IF に限定する）。
-func setUpIptablesCompatible(natIface string) error {
+// untrackedTag は Untracked の tag の番号（raw の untracked ポリシーで許可したパケットを逆変換から除く）。
+func setUpIptablesCompatible(natIface string, untrackedTag uint16) error {
 	// 振り分けには送信元アドレス（me）を使わない。ワークロードが送信元をホストのアドレスに
 	// 偽装すると、受信時の RPF の検査を通らず、送信時にはホスト発（OUTPUT 相当）と判定されて
 	// ワークロードの egress ポリシー（FORWARD 相当）を飛ばせてしまうため。
@@ -1091,10 +1092,12 @@ func setUpIptablesCompatible(natIface string) error {
 		},
 		// 11: R-PREROUTING 相当（setUpIpfwNormal で追加）
 		{
-			// SNAT した接続の応答の逆変換（宛先をワークロードのアドレスに戻す）
+			// SNAT した接続の応答の逆変換（宛先をワークロードのアドレスに戻す）。
+			// 直前の raw PREROUTING 相当（11）で untracked ポリシーが許可したパケット（Untracked の tag）は
+			// 変換しない。本家の NOTRACK のパケットは conntrack の情報を持たず、NAT でも変換されないため。
 			Number: IN_REVERSE_NAT,
 			Action: ipfw.NatAction{NatNumber: NAT_INSTANCE},
-			Match: ipfw.Match().SourceNet("any").DestNet("me").PacketDirection("in").InInterface(natIface),
+			Match: ipfw.Match().SourceNet("any").DestNet("me").PacketDirection("in").InInterface(natIface).NotTagged(untrackedTag),
 		},
 		// 13: M-PREROUTING 相当（setUpIpfwNormal で追加）
 		{

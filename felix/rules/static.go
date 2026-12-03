@@ -31,6 +31,7 @@ func (r *DefaultRuleRenderer) StaticFilterTableChains(ipVersion uint8) (chains [
 	chains = append(chains, r.StaticFilterForwardChains()...)
 	chains = append(chains, r.StaticFilterInputChains(ipVersion)...)
 	chains = append(chains, r.StaticFilterOutputChains(ipVersion)...)
+	chains = append(chains, r.stateCheckChain(ChainFilterStateCheck))
 	return
 }
 
@@ -68,7 +69,7 @@ func (r *DefaultRuleRenderer) acceptAlreadyAccepted() []Rule {
 //   - 記録（recordStateRule）: その段階の検査をすべて通過した位置でだけ record-state で記録する。
 //     途中のポリシー（pre-DNAT、片方のエンドポイント）で記録すると、後続のポリシーを評価する前に
 //     記録済みになり、以後の通信が後続のポリシーを飛ばすため。
-//   - 照合（establishedCheckRule）: 各通過の最初の段階の入口に check-state を1つだけ置く。
+//   - 照合（establishedCheckRules）: 各通過の最初の段階の入口で check-state を1回だけ行う（Untracked のパケットは検索しない）。
 //     同じ通過の中で同じ名前の check-state は1回しか検索されない（ip_fw_private.h の
 //     DYN_LOOKUP_NEEDED）ため、エンドポイントのチェインごとに置いても2つ目以降は働かない。
 //     一致すると、記録したルールの動作（Established の tag を付けて戻る）を check-state の位置で実行し、
@@ -89,6 +90,42 @@ const ConntrackFlowName = "calico"
 func (r *DefaultRuleRenderer) establishedCheckRule() Rule {
 	return Rule{
 		Action: CheckStateAction{FlowName: ConntrackFlowName},
+	}
+}
+
+// stateCheckChain は、check-state だけを持つチェインを返す（ChainFilterStateCheck / ChainMangleStateCheck）。
+// 記録済みの接続に一致すると、記録したルールの動作（Established の tag を付けて戻る）がこのチェインの中で
+// 実行され、呼び出し元へ戻る。一致しなければ末尾の return で戻る。
+func (r *DefaultRuleRenderer) stateCheckChain(name string) *Chain {
+	result := &Chain{
+		Name:  name,
+		Rules: []Rule{r.establishedCheckRule()},
+	}
+	if err := result.Organize(); err != nil {
+		log.WithField("err", err).Panic("Failed stateCheckChain result Organize")
+	}
+	return result
+}
+
+// establishedCheckRules は、段階の入口で記録済みの接続を照合するルールを返す。
+//
+//   - Untracked のパケット（raw の untracked ポリシーで許可、本家の NOTRACK）は状態を検索しない。
+//     本家の NOTRACK は、状態の新規記録だけでなく conntrack の検索の対象からも外すため。
+//     check-state 自体には条件を付けられない（条件部分を持たない）ので、check-state だけを持つ
+//     チェインを、Untracked でないときにだけ call する。
+//   - 一致した場合は Established の tag が付いて戻ってくるので、続けてこの段階を終える。
+//     一致しない場合と Untracked の場合は、そのまま後続の検査（ポリシーの評価）へ進む。
+func (r *DefaultRuleRenderer) establishedCheckRules(stateCheckChain string) []Rule {
+	return []Rule{
+		{
+			Match:  Match().NotTagged(r.IpfwTagUntracked),
+			Action: CallAction{Target: stateCheckChain},
+		},
+		{
+			Match:   Match().Tagged(r.IpfwTagEstablished),
+			Action:  ReturnAction{},
+			Comment: []string{"Recorded connection"},
+		},
 	}
 }
 
@@ -671,7 +708,8 @@ func (r *DefaultRuleRenderer) StaticFilterForwardChains() []*Chain {
 	// 記録済みの接続のパケットは、FORWARD 相当の検査をせずに戻る（POSTROUTING 相当へ進む）。
 	// 本家は各エンドポイントのチェインの ctstate RELATED,ESTABLISHED → ACCEPT で filter FORWARD を終える。
 	// 転送の送信時の通過で最初の check-state なので、ここで検索される（ConntrackFlowName を参照）。
-	rules = append(rules, r.establishedCheckRule())
+	// Untracked のパケットは検索せず、後続のエンドポイントのポリシーを評価する（establishedCheckRules）。
+	rules = append(rules, r.establishedCheckRules(ChainFilterStateCheck)...)
 	rules = append(rules,
 		Rule{
 			// Apply forward policy for the incoming Host endpoint if accept bit is clear which means the packet
@@ -768,7 +806,8 @@ func (r *DefaultRuleRenderer) filterOutputChain(ipVersion uint8) *Chain {
 
 	// 記録済みの接続のパケットは、OUTPUT 相当の検査をせずに戻る。
 	// ホスト発の通過で最初の check-state なので、ここで検索される（ConntrackFlowName を参照）。
-	rules = append(rules, r.establishedCheckRule())
+	// Untracked のパケットは検索しない（establishedCheckRules）。
+	rules = append(rules, r.establishedCheckRules(ChainFilterStateCheck)...)
 
 	// Accept immediately if we've already accepted this packet in the raw or mangle table.
 	rules = append(rules, r.acceptAlreadyAccepted()...)
@@ -891,6 +930,7 @@ func (r *DefaultRuleRenderer) StaticMangleTableChains(ipVersion uint8) []*Chain 
 		r.failsafeOutChain("mangle", ipVersion),
 		r.StaticManglePreroutingChain(ipVersion),
 		r.StaticManglePostroutingChain(ipVersion),
+		r.stateCheckChain(ChainMangleStateCheck),
 	)
 
 	return chains
@@ -914,7 +954,9 @@ func (r *DefaultRuleRenderer) StaticManglePreroutingChain(ipVersion uint8) *Chai
 	// filter の段階の最後で記録した接続の動的ルール（ConntrackFlowName）と照合する。
 	// 受信時の通過で最初の check-state なので、ここで検索される。一致すると、記録したルールの動作
 	// （Established の tag を付けて戻る）でこの段階を終え、F-INPUT 相当はその tag で許可する。
-	rules = append(rules, r.establishedCheckRule())
+	// Untracked のパケットは検索しない（establishedCheckRules）。この後の「raw で許可済み」の
+	// ルールで、本家と同じく mangle の段階を終える。
+	rules = append(rules, r.establishedCheckRules(ChainMangleStateCheck)...)
 
 	// Or if we've already accepted this packet in the raw table.
 	rules = append(rules,

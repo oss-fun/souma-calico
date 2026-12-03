@@ -116,6 +116,11 @@ const (
 	ChainRpfSkip = ChainNamePrefix + "rpf-skip"
 	ChainRawRpfSkip = ChainNamePrefix + "R-" + "rpf-skip"
 
+	// check-state だけを持つチェイン（移植で追加）。Untracked のパケットに状態の検索をさせないよう、
+	// 段階のチェインから「not tagged Untracked」の条件で call する（static.go の establishedCheckRules）。
+	ChainFilterStateCheck = ChainNamePrefix + "F-" + "state-check"
+	ChainMangleStateCheck = ChainNamePrefix + "M-" + "state-check"
+
 	WorkloadToEndpointPfx   = ChainNamePrefix + "tw-"
 	WorkloadPfxSpecialAllow = "ALLOW"
 	WorkloadFromEndpointPfx = ChainNamePrefix + "fw-"

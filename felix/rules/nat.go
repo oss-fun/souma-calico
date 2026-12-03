@@ -41,6 +41,12 @@ func (r *DefaultRuleRenderer) MakeNatOutgoingRule(protocol string, action ipfw.A
 	// xmit を使う場合も out が必要（ipfw(8): "So out is required ... whenever xmit is used."）。
 	match = match.PacketDirection("out")
 
+	// raw の untracked ポリシーで許可したパケット（Untracked の tag）は変換しない。
+	// 本家の NOTRACK のパケットは conntrack の情報を持たず、NAT でも変換されずに通過するため。
+	// Untracked の tag は受信時の raw で付き、転送の送信時まで残る（StaticFilterForwardChains では消さない）。
+	// ホスト発は raw OUTPUT 相当で付く。
+	match = match.NotTagged(r.IpfwTagUntracked)
+
 	if r.Config.IpfwNATOutgoingInterfaceFilter != "" {
 		match = match.OutInterface(r.Config.IpfwNATOutgoingInterfaceFilter)
 	}
