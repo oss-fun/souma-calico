@@ -17,7 +17,6 @@
 package intdataplane
 
 import (
-	"bufio"
 	"fmt"
 	"net"
 	"os"
@@ -25,11 +24,10 @@ import (
 	"reflect"
 	"regexp"
 	"sync"
-	"sync/atomic"
 	"strings"
+	"sync/atomic"
 	"time"
 
-	"golang.org/x/exp/slices"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/sirupsen/logrus"
 	log "github.com/sirupsen/logrus"
@@ -884,7 +882,8 @@ func (d *InternalDataplane) doStaticDataplaneConfig() {
 
 	d.setUpIpfwNormal()
 
-	d.setUpNonRuleChains()
+	// 参照されているがまだルールのないチェインは、ipfw.RuleSet が空のチェイン
+	// （count と return だけ）を置く（RuleSet.placeholderChain）。
 
 	log.Info("IPIP disabled. Not starting tunnel update thread.")
 }
@@ -892,20 +891,22 @@ func (d *InternalDataplane) doStaticDataplaneConfig() {
 func (d *InternalDataplane) setUpIpfwNormal() {
 	rules.InitChainNameToChain()
 
-	if err := setUpIptablesCompatible(); err != nil {
+	// NAT インスタンスは、それを参照する受信時の逆変換ルール（IN_REVERSE_NAT）より先に設定する。
+	// 設定前のインスタンスを参照するルールに当たったパケットは破棄されるため。
+	natIface := d.config.RulesConfig.IpfwNATOutgoingInterfaceFilter
+	rules.StaticNATConfig(natIface)
+
+	if err := setUpIptablesCompatible(natIface, d.config.RulesConfig.IpfwTagUntracked); err != nil {
 		log.WithError(err).Panic("setUpIptablesCompatible failed")
 	}
 
 	for _, t := range d.ipfwRawRuleSet {
 		rawChains := d.ruleRenderer.StaticRawTableChains(t.IPVersion)
 		t.UpdateChains(rawChains)
+		// 受信時の共通区画で1回だけ評価する（ホスト宛て・転送の両方を含む）
 		t.InsertOrAppendRules("R-PREROUTING", []ipfw.Rule{
 			{
 				Number: 11,
-				Action: ipfw.CallAction{Target: rules.ChainRawPrerouting},
-			},
-			{
-				Number: 31,
 				Action: ipfw.CallAction{Target: rules.ChainRawPrerouting},
 			},
 		})
@@ -917,14 +918,17 @@ func (d *InternalDataplane) setUpIpfwNormal() {
 	for _, t := range d.ipfwFilterRuleSet {
 		filterChains := d.ruleRenderer.StaticFilterTableChains(t.IPVersion)
 		t.UpdateChains(filterChains)
+		// FORWARD 相当は転送パケットの送信時（out）の区画で評価する。
+		// xmit は送信時にしか判定できないため（ipfw(8)）、受信時の区画には置かない。
 		ffRule := []ipfw.Rule{{
-			Number: 34,
+			Number: 44,
 			Action: ipfw.CallAction{Target: rules.ChainFilterForward},
 		}}
 		ffRule = append(ffRule, d.ruleRenderer.StaticFilterForwardAppendRules()...)
 		t.InsertOrAppendRules("F-FORWARD", ffRule)
+		// INPUT 相当は、逆変換後の宛先がホストだったパケットの区画で評価する
 		t.InsertOrAppendRules("F-INPUT", []ipfw.Rule{{
-			Number: 14,
+			Number: 34,
 			Action: ipfw.CallAction{Target: rules.ChainFilterInput},
 		}})
 		t.InsertOrAppendRules("F-OUTPUT", []ipfw.Rule{{
@@ -934,14 +938,13 @@ func (d *InternalDataplane) setUpIpfwNormal() {
 	}
 	for _, t := range d.ipfwNATRuleSet {
 		t.UpdateChains(d.ruleRenderer.StaticNATTableChains(t.IPVersion))
+		// N-PREROUTING 相当（宛先 NAT）を有効にする場合は、受信時の共通区画で
+		// 逆変換（IN_REVERSE_NAT = 12）と M-PREROUTING（13）との順序を設計してから置くこと。
+		// pre-DNAT ポリシー（M-PREROUTING）は、新規の接続を宛先 NAT の前の宛先で評価する必要がある。
 		/*
 		t.InsertOrAppendRules("N-PREROUTING", []ipfw.Rule{
 			{
 				Number: 13,
-				Action: ipfw.CallAction{Target: rules.ChainNATPrerouting},
-			},
-			{
-				Number: 33,
 				Action: ipfw.CallAction{Target: rules.ChainNATPrerouting},
 			},
 		})
@@ -952,7 +955,8 @@ func (d *InternalDataplane) setUpIpfwNormal() {
 				Action: ipfw.CallAction{Target: rules.ChainNATPostrouting},
 			},
 			{
-				Number: 38,
+				// 転送パケットの送信時（out）の区画
+				Number: 48,
 				Action: ipfw.CallAction{Target: rules.ChainNATPostrouting},
 			},
 		})
@@ -965,13 +969,11 @@ func (d *InternalDataplane) setUpIpfwNormal() {
 	}
 	for _, t := range d.ipfwMangleRuleSet {
 		t.UpdateChains(d.ruleRenderer.StaticMangleTableChains(t.IPVersion))
+		// 受信時の共通区画で1回だけ評価する（ホスト宛て・転送の両方を含む）。
+		// 逆変換（IN_REVERSE_NAT = 12）の後に置く。理由は IN_REVERSE_NAT の説明を参照。
 		t.InsertOrAppendRules("M-PREROUTING", []ipfw.Rule{
 			{
-				Number: 12,
-				Action: ipfw.CallAction{Target: rules.ChainManglePrerouting},
-			},
-			{
-				Number: 32,
+				Number: IN_MANGLE_PREROUTING,
 				Action: ipfw.CallAction{Target: rules.ChainManglePrerouting},
 			},
 		})
@@ -981,45 +983,102 @@ func (d *InternalDataplane) setUpIpfwNormal() {
 				Action: ipfw.CallAction{Target: rules.ChainManglePostrouting},
 			},
 			{
-				Number: 37,
+				// 転送パケットの送信時（out）の区画
+				Number: 47,
 				Action: ipfw.CallAction{Target: rules.ChainManglePostrouting},
 			},
 		})
 	}
 }
 
+// iptables の各 hook に相当する処理を、IPFW のどの通過で評価するかの振り分け。
+//
+// 通常の IPv4 の転送経路では、IPFW は同じパケットを受信時（in）と送信時（out）の
+// 両方で評価し得る（ipfw(8)）。そのため、受信時と送信時で区画を分ける。
+//
+//	1 受信時（in）の共通 → 10〜19: R-PREROUTING(11) → 逆変換 nat(12) → M-PREROUTING(13)
+//	                                → 変換後の宛先がホストなら 30 へ、そうでなければ受信時の評価を終了
+//	                     → 30〜39: INPUT 相当（F-INPUT）
+//	2 ホスト発（out）    → 20〜29: R-OUTPUT → F-OUTPUT → M/N-POSTROUTING
+//	3 転送・送信時（out）→ 40〜49: F-FORWARD → M-POSTROUTING → N-POSTROUTING（SNAT）
+//
+// 逆変換（SNAT した接続の応答の宛先をワークロードに戻す）の位置:
+//   - raw PREROUTING 相当の後に置く。Linux の raw（-300）は conntrack と NAT より前で、
+//     untracked のポリシーは変換前の宛先で評価されるため。
+//   - mangle PREROUTING 相当（check-state と pre-DNAT ポリシー）の前に置く。
+//     接続の状態は FORWARD 相当の最後（SNAT の前）に、ワークロードのアドレスで記録している。
+//     応答を変換前の宛先（ホストの NAT 用アドレス）のまま照合すると一致せず、pre-DNAT ポリシーが
+//     新規の着信として評価してしまう（新規の着信を拒否するポリシーがあると応答が落ちる）。
+//     Linux では、SNAT の応答は conntrack で ESTABLISHED と判定され、mangle で許可されて
+//     pre-DNAT ポリシーには届かない。逆変換してから照合すれば、同じく記録済みの接続として扱える。
+//   - 逆変換で宛先が変わるのは、SNAT した接続の応答（libalias の変換に当たるもの）だけである。
+//     ほかの着信は libalias が書き換えないため（NAT インスタンスは redirect も deny_in も使わない。
+//     rules.StaticNATConfig）、新規の接続の pre-DNAT ポリシーは今までどおり変換前の宛先で評価される。
+//   - 制限: 動的ルールが寿命で消えた後も libalias の変換が残っている応答は、変換後の宛先で
+//     pre-DNAT ポリシーに評価される（TCP の確立済みは動的ルールが net.inet.ip.fw.dyn_ack_lifetime、
+//     既定 300 秒、libalias は 86400 秒）。
+// 逆変換の後は、net.inet.ip.fw.one_pass=0（configureKernel で設定）により
+// nat ルールの次（IN_MANGLE_PREROUTING）から、変換後のパケットで評価が続く。
+//
+// FORWARD 相当を送信時に置くのは、xmit が送信時にしか判定できないため
+// （"the xmit interface can only be tested on outgoing packets"）。送信時でも recv は判定できる。
 const (
-	IN_ENTRY = 1
-	OUT_ENTRY = 2
-	FOR_ENTRY = 3
-	END_ENTRY = 4
-	IN_RULE = 10
-	IN_END = 19
-	OUT_RULE = 20
-	OUT_END = 29
-	FOR_RULE = 30
-	FOR_END = 39
-	END_RULE = 65534
+	IN_ENTRY       = 1
+	OUT_ENTRY      = 2
+	FOR_OUT_ENTRY  = 3
+	END_ENTRY      = 4
+	IN_RULE        = 10
+	IN_REVERSE_NAT = 12
+	// M-PREROUTING 相当（setUpIpfwNormal で追加）
+	IN_MANGLE_PREROUTING = 13
+	IN_TO_LOCAL    = 14
+	IN_END         = 19
+	OUT_RULE       = 20
+	OUT_END        = 29
+	LOCAL_IN_RULE  = 30
+	LOCAL_IN_END   = 39
+	FOR_OUT_RULE   = 40
+	FOR_OUT_END    = 49
+	END_RULE       = 65534
+
+	// 受信時の逆変換と送信時の SNAT（rules.NATOutgoingChain）で使う NAT インスタンス番号
+	NAT_INSTANCE = 1
 
 	RESTORE_FILE = "/tmp/ipfw_restore.sh"
 )
 
-func setUpIptablesCompatible() error {
+// setUpIptablesCompatible は振り分けのルールを入れる。
+// natIface は外向きインターフェース名（逆変換を受信時のこの IF に限定する）。
+// untrackedTag は Untracked の tag の番号（raw の untracked ポリシーで許可したパケットを逆変換から除く）。
+func setUpIptablesCompatible(natIface string, untrackedTag uint16) error {
+	// 振り分けには送信元アドレス（me）を使わない。ワークロードが送信元をホストのアドレスに
+	// 偽装すると、受信時の RPF の検査を通らず、送信時にはホスト発（OUTPUT 相当）と判定されて
+	// ワークロードの egress ポリシー（FORWARD 相当）を飛ばせてしまうため。
+	//   受信時（in）: すべてのパケットを共通区画に入れる（RPF・raw / mangle PREROUTING 相当を必ず通す）。
+	//   送信時（out）: 受信インターフェースの有無で、ホスト発と転送を分ける。
+	//     ipfw_chk() は送信時の受信インターフェースを m_rcvif(m) とし、ホストが生成したパケットでは NULL になる
+	//     （ICMP の応答も icmp_send() で rcvif を NULL にする）。iface_match() は ifp == NULL のとき不一致なので、
+	//     recv '*'（glob）は「受信インターフェースがある＝転送」、not recv '*' は「ホスト発」に一致する。
+	//     '*' はシェルに展開されないよう引用符で囲む（InInterface / NotInInterface）。
 	firstRule := []ipfw.Rule {
 		{
+			// 受信時（in）はホスト宛て・転送の区別なく共通区画に入れる。
+			// どちらかは逆変換の後でないと決まらないため。
 			Number: IN_ENTRY,
 			Action: ipfw.CallAction{RuleNumber: IN_RULE},
-			Match: ipfw.Match().NotSourceNet("me").DestNet("me").PacketDirection("in"),
+			Match: ipfw.Match().SourceNet("any").DestNet("any").PacketDirection("in"),
 		},
 		{
+			// ホスト発の送信時（out）: OUTPUT → POSTROUTING 相当を評価する
 			Number: OUT_ENTRY,
 			Action: ipfw.CallAction{RuleNumber: OUT_RULE},
-			Match: ipfw.Match().SourceNet("me").NotDestNet("me").PacketDirection("out"),
+			Match: ipfw.Match().SourceNet("any").DestNet("any").PacketDirection("out").NotInInterface("*"),
 		},
 		{
-			Number: FOR_ENTRY,
-			Action: ipfw.CallAction{RuleNumber: FOR_RULE},
-			Match: ipfw.Match().NotSourceNet("me").NotDestNet("me"),
+			// 転送パケットの送信時（out）: FORWARD → POSTROUTING 相当を評価する
+			Number: FOR_OUT_ENTRY,
+			Action: ipfw.CallAction{RuleNumber: FOR_OUT_RULE},
+			Match: ipfw.Match().SourceNet("any").DestNet("any").PacketDirection("out").InInterface("*"),
 		},
 		{
 			Number: END_ENTRY,
@@ -1031,8 +1090,36 @@ func setUpIptablesCompatible() error {
 			Action: ipfw.CountAction{},
 			Comment: []string{"in packet"},
 		},
+		// 11: R-PREROUTING 相当（setUpIpfwNormal で追加）
 		{
+			// SNAT した接続の応答の逆変換（宛先をワークロードのアドレスに戻す）。
+			// 直前の raw PREROUTING 相当（11）で untracked ポリシーが許可したパケット（Untracked の tag）は
+			// 変換しない。本家の NOTRACK のパケットは conntrack の情報を持たず、NAT でも変換されないため。
+			Number: IN_REVERSE_NAT,
+			Action: ipfw.NatAction{NatNumber: NAT_INSTANCE},
+			Match: ipfw.Match().SourceNet("any").DestNet("me").PacketDirection("in").InInterface(natIface).NotTagged(untrackedTag),
+		},
+		// 13: M-PREROUTING 相当（setUpIpfwNormal で追加）
+		{
+			// 変換後の宛先がホストなら INPUT 相当の区画へ
+			Number: IN_TO_LOCAL,
+			Action: ipfw.SkiptoAction{RuleNumber: LOCAL_IN_RULE},
+			Match: ipfw.Match().SourceNet("any").DestNet("me"),
+		},
+		{
+			// 転送パケット: 受信時の評価はここまで（FORWARD 以降は送信時に評価する）
 			Number: IN_END,
+			Action: ipfw.SkiptoAction{RuleNumber: END_RULE},
+			Match: ipfw.Match().SourceNet("any").DestNet("any"),
+		},
+		{
+			Number: LOCAL_IN_RULE,
+			Action: ipfw.CountAction{},
+			Comment: []string{"local in packet"},
+		},
+		// 34: F-INPUT 相当（setUpIpfwNormal で追加）
+		{
+			Number: LOCAL_IN_END,
 			Action: ipfw.SkiptoAction{RuleNumber: END_RULE},
 			Match: ipfw.Match().SourceNet("any").DestNet("any"),
 		},
@@ -1047,12 +1134,12 @@ func setUpIptablesCompatible() error {
 			Match: ipfw.Match().SourceNet("any").DestNet("any"),
 		},
 		{
-			Number: FOR_RULE,
+			Number: FOR_OUT_RULE,
 			Action: ipfw.CountAction{},
-			Comment: []string{"forward packet"},
+			Comment: []string{"forward out packet"},
 		},
 		{
-			Number: FOR_END,
+			Number: FOR_OUT_END,
 			Action: ipfw.SkiptoAction{RuleNumber: END_RULE},
 			Match: ipfw.Match().SourceNet("any").DestNet("any"),
 		},
@@ -1061,147 +1148,12 @@ func setUpIptablesCompatible() error {
 	if err := ipfw.RulesToRestoreFile(firstRule, RESTORE_FILE); err != nil {
 		return fmt.Errorf("RulesToRestoreFile failed: %v", err)
 	}
-	if err := exec.Command(RESTORE_FILE).Run(); err != nil {
-		return fmt.Errorf("exec.Command.Run Failed: %v", err)
+	// スクリプトは set -e で、失敗したルールの行で止まる（ipfw.RestoreScriptHeader）。
+	// 失敗したときは ipfw の出力（標準エラーを含む）をエラーに含める。
+	if out, err := exec.Command(RESTORE_FILE).CombinedOutput(); err != nil {
+		return fmt.Errorf("exec %s failed: %v: %s", RESTORE_FILE, err, strings.TrimSpace(string(out)))
 	}
 	return nil
-}
-
-// TODO: これうまく動いていない（skiptoやcallで呼ばれるチェインが定義されきってない）
-// ルールの入っていないチェインの処理
-// これがなければjampがうまくいかない
-func (d *InternalDataplane) setUpNonRuleChains() {
-	// ルールの入っていないチェインの探索
-	rc, fc, mc , err := findNonRuleChains()
-	if err != nil {
-		log.WithError(err).Panic("setUpNonRuleChains failed")
-	}
-
-	// 多分natはない
-	// chainルール追加
-	for _, t := range d.ipfwRawRuleSet {
-		for name, number := range rc {
-			t.InsertOrAppendRules(name, []ipfw.Rule{
-				{
-					Number: number,
-					Action: ipfw.CountAction{},
-				},
-				{
-					Number: number+99,
-					Action: ipfw.ReturnAction{},
-				},
-			})
-		}
-	}
-	for _, t := range d.ipfwFilterRuleSet {
-		for name, number := range fc {
-			t.InsertOrAppendRules(name, []ipfw.Rule{
-				{
-					Number: number,
-					Action: ipfw.CountAction{},
-				},
-				{
-					Number: number+99,
-					Action: ipfw.ReturnAction{},
-				},
-			})
-		}
-	}
-	for _, t := range d.ipfwMangleRuleSet {
-		for name, number := range mc {
-			t.InsertOrAppendRules(name, []ipfw.Rule{
-				{
-					Number: number,
-					Action: ipfw.CountAction{},
-				},
-				{
-					Number: number+99,
-					Action: ipfw.ReturnAction{},
-				},
-			})
-		}
-	}
-}
-
-// InsertOrAppend版
-func findNonRuleChains() (map[string]uint16, map[string]uint16, map[string]uint16, error) {
-	rawChains    := make(map[string]uint16)
-	filterChains := make(map[string]uint16)
-	mangleChains := make(map[string]uint16)
-
-	// ipfw listの結果から番号を取得
-	var result []int
-	// ipfw list実行
-	cmd := exec.Command("ipfw", "list")
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		log.WithError(err).Warnf("Failed to get stdout pipe for ipfw list")
-		return rawChains, filterChains, mangleChains, err
-	}
-	err = cmd.Start()
-	if err != nil {
-		log.WithError(err).Warnf("Failed to start ipfw list")
-		closeErr := stdout.Close()
-		if closeErr != nil {
-			log.WithError(closeErr).Warn("Error closing stdout after Start() failed.")
-		}
-		return rawChains, filterChains, mangleChains, err
-	}
-
-	// 結果のパース
-	scanner := bufio.NewScanner(stdout)
-	for scanner.Scan() {
-		line := scanner.Text()
-		// ルール番号取得
-		num, ok := ipfw.ExtractLeadingRuleNumber(line)
-		if !ok {
-			log.Warnf("Failed read rule number: %s", line)
-			continue
-		}
-		// chainスタート行ではない or すでにチェイン記録済み
-		if num%100 != 0 || slices.Contains(result, num) {
-			continue
-		}
-		// 値を記録
-		result = append(result, num)
-	}
-
-	fmt.Printf("[souma-log] result: %v\n", result)
-
-	// ChainNameToChainから番号を取得->出力されていないchainをあぶり出し
-	for _, c := range ipfw.ChainNameToChain {
-		/*
-		// TODO: 辻褄合わせ
-		// *append*ついているやつをスキップ
-		if strings.Contains(c.Name, "append") {
-			fmt.Printf("[souma-log] skip %s\n", c.Name)
-			continue
-		}
-		*/
-
-		// resultに値がない（chainNumberが出力されていない）
-		if !slices.Contains(result, int(c.Number)) {
-			// Tableに分けて格納
-			if strings.Contains(c.Name, "R-") {
-				rawChains[c.Name] = c.Number
-				continue
-			}
-			if strings.Contains(c.Name, "F-") {
-				filterChains[c.Name] = c.Number
-				continue
-			}
-			if strings.Contains(c.Name, "M-") {
-				mangleChains[c.Name] = c.Number
-				continue
-			}
-		}
-	}
-	fmt.Printf("[souma-log] raw: %v\n", rawChains)
-	fmt.Printf("[souma-log] filter: %v\n", filterChains)
-	fmt.Printf("[souma-log] mangle: %v\n", mangleChains)
-
-	return rawChains, filterChains, mangleChains, nil
-
 }
 
 func stringToProtocol(protocol string) (labelindex.IpfwTablePortProtocol, error) {
@@ -1448,6 +1400,17 @@ func (d *InternalDataplane) configureKernel() {
 	err = exec.Command("sysctl", "-w", "net.inet.ip.forwarding=1").Run()
 	if err != nil {
 		log.WithError(err).Error("Failed to set IPv4 forwarding sysctl")
+	}
+
+	// ipfw nat の後も評価を続けるため one_pass を無効にする。
+	// one_pass=1（既定）では nat を実行したルールでその通過の評価が終わり、
+	// 受信時の逆変換の後に変換後の宛先で振り分けられない。
+	// one_pass=0 では nat を実行したルールの次から評価が続く（ip_fw_pfil.c の IP_FW_NAT → goto again）。
+	log.Info("Disabling ipfw one_pass so that evaluation continues after nat.")
+	err = exec.Command("sysctl", "-w", "net.inet.ip.fw.one_pass=0").Run()
+	if err != nil {
+		log.WithError(err).Error("Failed to set net.inet.ip.fw.one_pass=0; " +
+			"packets will not be dispatched after reverse NAT")
 	}
 }
 

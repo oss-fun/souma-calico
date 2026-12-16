@@ -116,6 +116,11 @@ const (
 	ChainRpfSkip = ChainNamePrefix + "rpf-skip"
 	ChainRawRpfSkip = ChainNamePrefix + "R-" + "rpf-skip"
 
+	// check-state だけを持つチェイン（移植で追加）。Untracked のパケットに状態の検索をさせないよう、
+	// 段階のチェインから「not tagged Untracked」の条件で call する（static.go の establishedCheckRules）。
+	ChainFilterStateCheck = ChainNamePrefix + "F-" + "state-check"
+	ChainMangleStateCheck = ChainNamePrefix + "M-" + "state-check"
+
 	WorkloadToEndpointPfx   = ChainNamePrefix + "tw-"
 	WorkloadPfxSpecialAllow = "ALLOW"
 	WorkloadFromEndpointPfx = ChainNamePrefix + "fw-"
@@ -238,6 +243,7 @@ var (
 )
 
 type RuleRenderer interface {
+	RPFSkipChain(spoofConfig map[string][]string) *ipfw.Chain
 	StaticFilterTableChains(ipVersion uint8) []*ipfw.Chain
 	StaticNATTableChains(ipVersion uint8) []*ipfw.Chain
 	StaticNATPostroutingChains(ipVersion uint8) []*ipfw.Chain
@@ -255,7 +261,7 @@ type RuleRenderer interface {
 		egressPolicies []*PolicyGroup,
 		profileIDs []string,
 	) []*ipfw.Chain
-	PolicyGroupToIpfwChains(group *PolicyGroup) []*ipfw.Chain
+	PolicyGroupToIpfwChains(table string, group *PolicyGroup) []*ipfw.Chain
 
 	WorkloadInterfaceAllowChains(table string, endpoints map[proto.WorkloadEndpointID]*proto.WorkloadEndpoint) []*ipfw.Chain
 
@@ -297,8 +303,8 @@ type RuleRenderer interface {
 		preDNATPolicies []*PolicyGroup,
 	) []*ipfw.Chain
 
-	PolicyToIpfwChains(policyID *proto.PolicyID, policy *proto.Policy, ipVersion uint8) []*ipfw.Chain
-	ProfileToIpfwChains(profileID *proto.ProfileID, policy *proto.Profile, ipVersion uint8) (inbound, outbound *ipfw.Chain)
+	PolicyToIpfwChains(table string, policyID *proto.PolicyID, policy *proto.Policy, ipVersion uint8) []*ipfw.Chain
+	ProfileToIpfwChains(table string, profileID *proto.ProfileID, policy *proto.Profile, ipVersion uint8) (inbound, outbound *ipfw.Chain)
 	ProtoRuleToIpfwRules(pRule *proto.Rule, ipVersion uint8) []ipfw.Rule
 
 	MakeNatOutgoingRule(protocol string, action ipfw.Action, ipVersion uint8) ipfw.Rule
@@ -346,6 +352,15 @@ type Config struct {
 	// ipfwMarkNonCaliEndpoint is an endpoint mark which is reserved
 	// to mark non-calico (workload or host) endpoint.
 	IpfwTagNonCaliEndpoint uint16
+	// IpfwTagFailsafe は、failsafe のチェインで許可したことを示す。
+	// 本家の failsafe は ACCEPT でその table の処理だけを終える。IPFW では、呼び出し元の段階が
+	// この tag を見て段階を終え、tag を消す（後続の段階へ許可を持ち越さない）。
+	IpfwTagFailsafe uint16
+	// IpfwTagEstablished は、記録済みの接続（check-state :calico で一致）であることを示す。
+	IpfwTagEstablished uint16
+	// IpfwTagUntracked は、raw の untracked（doNotTrack）ポリシーで許可したことを示す。
+	// 本家の NOTRACK に当たり、filter の段階はこの tag があれば接続の状態を記録しない。
+	IpfwTagUntracked uint16
 
 	OpenStackMetadataIP          net.IP
 	OpenStackMetadataPort        uint16
@@ -416,6 +431,8 @@ func NewRenderer(config Config) RuleRenderer {
 
 	// Convert configured actions to rule slices.
 	// First, what should we do with packets that come from workloads to the host itself.
+	// DefaultEndpointToHostAction の設定値は DROP・RETURN・ACCEPT（既定 DROP）。
+	// RETURN は本家と同じく default 分岐で扱う。使い方は filterWorkloadToHostChain を参照。
 	var inputAllowActions []ipfw.Action
 	switch config.EndpointToHostAction {
 	case "DROP":
@@ -430,12 +447,29 @@ func NewRenderer(config Config) RuleRenderer {
 	}
 
 	// What should we do with packets that are accepted in the forwarding chain
+	//
+	// iptables の ACCEPT は、その table / hook の処理だけを終え、次の処理段階
+	// （raw → mangle → nat → filter、FORWARD の後の POSTROUTING など）へ進む。
+	// 一方 IPFW の allow はその通過の評価全体を終える（ipfw(8): "The search terminates."）。
+	// allow のままだと、mangle PREROUTING 相当の後の逆変換 NAT や、
+	// filter の後の POSTROUTING 相当の SNAT が実行されない。
+	//
+	// そのため、Calico のチェインの ACCEPT は RETURN で再現し、現在の処理段階だけを終える。
+	// 許可の判定結果は Accept の tag で後続の段階に伝える
+	// （本家の IptablesFilterAllowAction / IptablesMangleAllowAction = RETURN と同じ仕組み）。
+	// 評価の最後は、各区画の skipto 65534 から 65534 / 65535 のルールで終える。
 	var filterAllowAction, mangleAllowAction ipfw.Action
-	log.Info("filter table allowed packets will be accepted immediately.")
-	filterAllowAction = ipfw.AllowAction{}
+	if config.IpfwFilterAllowAction != "RETURN" || config.IpfwMangleAllowAction != "RETURN" {
+		log.WithFields(log.Fields{
+			"IpfwFilterAllowAction": config.IpfwFilterAllowAction,
+			"IpfwMangleAllowAction": config.IpfwMangleAllowAction,
+		}).Info("ACCEPT is rendered as RETURN on IPFW so that later stages (NAT, POSTROUTING) still run.")
+	}
+	log.Info("filter table allowed packets will be returned to the next stage.")
+	filterAllowAction = ipfw.ReturnAction{}
 
-	log.Info("mangle table allowed packets will be accepted immediately.")
-	mangleAllowAction = ipfw.AllowAction{}
+	log.Info("mangle table allowed packets will be returned to the next stage.")
+	mangleAllowAction = ipfw.ReturnAction{}
 
 	// How should we block CIDRs for loop prevention?
 	var blockCIDRAction ipfw.Action
@@ -478,5 +512,9 @@ func AddTableNameToChainName(table, chainName string) string {
 		return chainName
 	}
 	insertPos := pos + len(ChainNamePrefix)
+	if strings.HasPrefix(chainName[insertPos:], prefix) {
+		// すでにテーブル名が付いている（例: cali-F-...）。二重に付けない。
+		return chainName
+	}
 	return chainName[:insertPos] + prefix + chainName[insertPos:]
 }

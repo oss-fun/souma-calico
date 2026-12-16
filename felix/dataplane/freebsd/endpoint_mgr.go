@@ -868,22 +868,12 @@ func (m *endpointManager) hasSourceSpoofingConfiguration(interfaceName string) b
 
 func (m *endpointManager) updateRPFSkipChain() {
 	log.Debug("Updating RPF skip chain")
-	chain := &ipfw.Chain{
-		Name:  rules.ChainRpfSkip,
-		Rules: make([]ipfw.Rule, 0),
-	}
-	if err := chain.Organize(); err != nil {
-		log.WithField("err", err).Panic("Failed updateRPFSkipChain result Organize")
-	}
-	for interfaceName, addresses := range m.sourceSpoofingConfig {
-		for _, addr := range addresses {
-			chain.Rules = append(chain.Rules, ipfw.Rule{
-				Match:  ipfw.Match().InInterface(interfaceName).SourceNet(addr),
-				Action: ipfw.AllowAction{},
-			})
-		}
-	}
-	m.rawRuleSet.UpdateChain(chain)
+	// チェインの生成は rules.RPFSkipChain に任せる。以前の実装には次の問題があった。
+	// - ルールを追加する前に Organize() していたため、追加したルールに番号が付かなかった。
+	// - 名前にテーブル名（R-）がなく、raw の R-PREROUTING から呼ぶ名前と一致せず、
+	//   反映済みとも認識されなかった。
+	// - raw の中で allow を使っており、IPFW では評価全体が終わってしまう。
+	m.rawRuleSet.UpdateChain(m.ruleRenderer.RPFSkipChain(m.sourceSpoofingConfig))
 }
 
 func (m *endpointManager) resolveEndpointTags() {
@@ -1472,10 +1462,11 @@ func (m *endpointManager) increfGroups(groups []*rules.PolicyGroup) {
 		refcnt := m.policyChainRefCounts[group.ChainName()]
 		if refcnt == 0 {
 			// This group just became active.
-			chains := m.ruleRenderer.PolicyGroupToIpfwChains(group)
-			m.filterRuleSet.UpdateChains(chains)
-			m.mangleRuleSet.UpdateChains(chains)
-			m.rawRuleSet.UpdateChains(chains)
+			// テーブルごとにテーブル名付きの名前で作る（rules.PolicyToIpfwChains を参照）。
+			// 参照数は、テーブルに依存しない group.ChainName() で管理する。
+			m.filterRuleSet.UpdateChains(m.ruleRenderer.PolicyGroupToIpfwChains("filter", group))
+			m.mangleRuleSet.UpdateChains(m.ruleRenderer.PolicyGroupToIpfwChains("mangle", group))
+			m.rawRuleSet.UpdateChains(m.ruleRenderer.PolicyGroupToIpfwChains("raw", group))
 		}
 		m.policyChainRefCounts[group.ChainName()] = refcnt + 1
 	}
@@ -1490,9 +1481,9 @@ func (m *endpointManager) decrefGroups(chainNames []string) {
 		if refcnt == 1 {
 			// This chain just became inactive.
 			log.WithField("chainName", chainName).Debug("Policy group chain no longer referenced.  Removing chain.")
-			m.filterRuleSet.RemoveChainByName(chainName)
-			m.mangleRuleSet.RemoveChainByName(chainName)
-			m.rawRuleSet.RemoveChainByName(chainName)
+			m.filterRuleSet.RemoveChainByName(rules.AddTableNameToChainName("filter", chainName))
+			m.mangleRuleSet.RemoveChainByName(rules.AddTableNameToChainName("mangle", chainName))
+			m.rawRuleSet.RemoveChainByName(rules.AddTableNameToChainName("raw", chainName))
 			delete(m.policyChainRefCounts, chainName)
 			continue
 		}

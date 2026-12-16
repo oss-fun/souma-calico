@@ -71,25 +71,78 @@ func (r Rule) renderInner(fragments []string, prefixFragment string, features *e
 			fragments = append(fragments, actionFragment)
 		}
 	}
-	matchFragment := r.Match.Render()
-	if matchFragment != "" {
-		fragments = append(fragments, matchFragment)
+	if _, isCheckState := r.Action.(CheckStateAction); isCheckState {
+		// check-state は条件部分を持たない。ipfw(8) と sbin/ipfw/ipfw2.c の compile_rule() は、
+		// check-state の直後のコメント（// …）だけを受け付けて残りを読まないため、
+		// 条件部分を付けるとハッシュのコメントが付かなくなる。
 	} else {
-		allPacketMatch := Match().SourceNet("any").DestNet("any").Render()
-		fragments = append(fragments, allPacketMatch)
-	}
-	if len(r.Comment) > 0 {
-		for _, c := range r.Comment {
-			fragments = append(fragments, fmt.Sprintf("// %s", c))
+		matchFragment := r.Match.Render()
+		if matchFragment != "" {
+			fragments = append(fragments, matchFragment)
+		} else {
+			allPacketMatch := Match().SourceNet("any").DestNet("any").Render()
+			fragments = append(fragments, allPacketMatch)
 		}
 	}
-	if prefixFragment != "" {
-		fragments = append(fragments, prefixFragment)
+	if comment := renderComment(r.Comment, prefixFragment); comment != "" {
+		fragments = append(fragments, comment)
 	}
 	return strings.Join(fragments, " ")
 }
 
-var shellUnsafe = regexp.MustCompile(`[^\w @%+=:,./#-]`)
+// MaxIpfwCommentLen は、ipfw のコメント（最初の "//" より後ろ）の最大の長さ。
+// sbin/ipfw/ipfw2.c の fill_comment() は、"//" より後ろの各語の長さ+1 の合計が 84 を超えると
+// "comment too long (max 80 chars)" で失敗する。余裕を見て 80 文字にする。
+const MaxIpfwCommentLen = 80
+
+// renderComment は、説明のコメント（comments）とハッシュのコメント（prefixFragment、"// cali:..."）を
+// つないだコメント部分を返す。形は "// 説明1 // 説明2 // cali:..."。
+//
+//   - ルールは sh のスクリプトとして実行する（execIpfwRestore / RulesToRestoreFile）ため、
+//     説明に ; や引用符などがあるとシェルに解釈される（; ならそこでコマンドが分かれ、残りが別の
+//     コマンドとして実行される）。シェルで安全な文字以外は _ に置き換える。
+//   - 長さが MaxIpfwCommentLen を超えると ipfw add が失敗する。ハッシュのコメントは読み直しに
+//     必要なので必ず残し、説明の側を切り詰める（入りきらなければ説明を省く）。
+func renderComment(comments []string, prefixFragment string) string {
+	escaped := make([]string, 0, len(comments))
+	for _, c := range comments {
+		if c = strings.TrimSpace(escapeComment(c)); c != "" {
+			escaped = append(escaped, c)
+		}
+	}
+	description := strings.Join(escaped, " // ")
+	hash := strings.TrimPrefix(prefixFragment, "// ")
+
+	// 説明に使える長さ（ハッシュがあるときは " // " とハッシュの分を除く）
+	available := MaxIpfwCommentLen
+	if hash != "" {
+		available -= len(" // ") + len(hash)
+	}
+	if len(description) > available {
+		if available > 0 {
+			description = strings.TrimSpace(description[:available])
+		} else {
+			description = ""
+		}
+	}
+
+	switch {
+	case description != "" && hash != "":
+		return "// " + description + " // " + hash
+	case description != "":
+		return "// " + description
+	case hash != "":
+		return "// " + hash
+	default:
+		return ""
+	}
+}
+
+// shellUnsafe は、コメントに残すとシェルに解釈される文字（許可する文字以外）に一致する。
+// # は語の先頭にあるとシェルのコメントになり、それ以降（ハッシュのコメントを含む）が捨てられる。
+// コマンド自体は成功するため set -e でも検出できず、ハッシュのないルールが管理対象から漏れる。
+// そのため # も許可しない。
+var shellUnsafe = regexp.MustCompile(`[^\w @%+=:,./-]`)
 
 func escapeComment(s string) string {
 	return shellUnsafe.ReplaceAllString(s, "_")
@@ -192,6 +245,14 @@ func (c *Chain) Organize() error {
 		return fmt.Errorf("Chain is nill")
 	}
 
+	// 本体のルール数の検査。区画は「開始番号: count」「開始番号+1〜+N: 本体」
+	// 「開始番号+RULE_BUF-1: return」なので、本体は MaxChainBodyRules 個まで。
+	// 超えると末尾の return と同じ番号になるか、次のチェインの区画に入り込む。
+	if len(c.Rules) > MaxChainBodyRules {
+		return fmt.Errorf("chain %s has %d rules, but at most %d rules fit in a %d-number block",
+			c.Name, len(c.Rules), MaxChainBodyRules, RULE_BUF)
+	}
+
 	// chain番号の生成
 	start := c.GetStartRuleNum()
 	if start == 65535 {
@@ -200,6 +261,11 @@ func (c *Chain) Organize() error {
 		if err != nil {
 			return fmt.Errorf("SetNewNumber failed: %v", err)
 		}
+	}
+	// 区画全体（開始番号〜開始番号+RULE_BUF-1）が使える番号に収まることを確認する。
+	if int(start)+RULE_BUF-1 > MaxChainRuleNumber {
+		return fmt.Errorf("chain %s block %d-%d exceeds the maximum rule number %d",
+			c.Name, start, int(start)+RULE_BUF-1, MaxChainRuleNumber)
 	}
 	c.Number = start
 
@@ -230,24 +296,43 @@ func (c *Chain) Organize() error {
 }
 
 const (
+	// 1つのチェインに割り当てる番号の区画の大きさ。
 	RULE_BUF = 100
+
+	// チェインに使える最大のルール番号。
+	// 65534 は各区画の終わりの skipto 先（END_RULE）、65535 は IPFW の既定ルールのため使わない。
+	MaxChainRuleNumber = 65533
+
+	// 1つのチェインの本体に置けるルール数（先頭の count と末尾の return を除く）。
+	MaxChainBodyRules = RULE_BUF - 2
 )
 
+// 呼び出しの深さについて:
+// IPFW の call の呼び出し履歴は 16 段まで（ipfw(8): "currently has size of 16 entries"）。
+// 上限に達した状態の call は、呼び出し先へ移らずに次のルールへ進む（ip_fw2.c O_CALLRETURN）。
+// 現在の構成での最大の深さは、振り分け(1) → 段階のチェイン(2) → dispatch / host endpoint dispatch(3)
+// → エンドポイントのチェイン（skipto のため増えない）→ ポリシーグループ(4) → ポリシー(5) で、16 段未満。
+// チェインの入れ子を増やす場合は、この深さを確認すること。
+
 // chain番号の生成
+//
+// 既存のチェインの最大の開始番号 + RULE_BUF を新しい開始番号にする。
+// uint16 で計算すると上限を超えたときに低い番号へ折り返すため、int で計算し、
+// 区画全体（開始番号〜開始番号+RULE_BUF-1）が MaxChainRuleNumber に収まることを確認する。
 func SetNewNumber() (uint16, error) {
-	var result uint16
+	max := 0
 	for _, c := range ChainNameToChain {
-		n := c.Number
-		if result < n {
-			result = n
+		if n := int(c.Number); n > max {
+			max = n
 		}
 	}
-	result = result + RULE_BUF
-	if result >= 65535 {
-		return 0, fmt.Errorf("No Enough Chain Num")
+	next := max + RULE_BUF
+	if next+RULE_BUF-1 > MaxChainRuleNumber {
+		return 0, fmt.Errorf("no chain number block left: next block %d-%d exceeds %d",
+			next, next+RULE_BUF-1, MaxChainRuleNumber)
 	}
 
-	return result, nil
+	return uint16(next), nil
 }
 
 func (c *Chain) GetFinRuleNum() uint16 {
@@ -276,7 +361,7 @@ func RulesToRestoreFile(rules []Rule, path string) error {
 	}
 	defer file.Close()
 
-	_, err = file.Write([]byte("#!/bin/sh\n"))
+	_, err = file.Write([]byte(RestoreScriptHeader))
 	if err != nil {
 		return fmt.Errorf("Write failed: %v", err)
 	}
@@ -284,11 +369,18 @@ func RulesToRestoreFile(rules []Rule, path string) error {
 	for _, r := range rules {
 		_, err = file.Write([]byte(fmt.Sprintf("%s\n", r.RenderRaw(""))))
 		if err != nil {
-			return fmt.Errorf("Write Rule(%s) failed: %v", r.Number, err)
+			return fmt.Errorf("Write Rule(%d) failed: %v", r.Number, err)
 		}
 	}
 	return nil
 }
+
+// RestoreScriptHeader はルールを反映するスクリプトの先頭。
+// set -e により、ipfw のコマンドが失敗した行でスクリプトを止め、0 以外で終了させる。
+// 以前は最後のコマンドの終了状態だけが返り、途中のルール（deny など）の追加に失敗しても
+// 成功として扱われ、キャッシュも成功した状態に更新されていた。
+// 失敗してよいコマンド（存在しないかもしれない番号の削除など）は、行の側で明示的に失敗を許す。
+const RestoreScriptHeader = "#!/bin/sh\nset -e\n"
 
 // 独自実装（必要か確認中）
 func BytesToRestoreFile(rules []byte, path string) error {
@@ -298,7 +390,7 @@ func BytesToRestoreFile(rules []byte, path string) error {
 	}
 	defer file.Close()
 
-	_, err = file.Write([]byte("#!/bin/sh\n"))
+	_, err = file.Write([]byte(RestoreScriptHeader))
 	if err != nil {
 		return fmt.Errorf("Write shell header failed: %v", err)
 	}

@@ -305,7 +305,10 @@ func (r *DefaultRuleRenderer) endpointSetTagChain(
 	}
 	return result
 }
-func (r *DefaultRuleRenderer) PolicyGroupToIpfwChains(group *PolicyGroup) []*Chain {
+// PolicyGroupToIpfwChains は table 用のポリシーグループのチェインを返す。
+// グループのチェイン名と、そこから呼ぶポリシーのチェイン名はテーブル名付きにする
+// （PolicyToIpfwChains を参照）。
+func (r *DefaultRuleRenderer) PolicyGroupToIpfwChains(table string, group *PolicyGroup) []*Chain {
 	rules := make([]Rule, 0, len(group.PolicyNames)*2-1)
 	polChainPrefix := PolicyInboundPfx
 	if group.Direction == PolicyDirectionOutbound {
@@ -321,8 +324,9 @@ func (r *DefaultRuleRenderer) PolicyGroupToIpfwChains(group *PolicyGroup) []*Cha
 			// chain has a similar rule that only checks the accept bit.  Pass
 			// is handled differently in the per-endpoint chain because we need
 			// to continue processing in the same chain on a pass rule.
+			// 本家: MarkNotClear(Pass | Accept) = Pass か Accept のどちらかがある（OR）
 			rules = append(rules, Rule{
-				Match:   Match().Tagged(r.IpfwTagPass | r.IpfwTagAccept),
+				Match:   Match().TaggedAnyOf(r.IpfwTagPass, r.IpfwTagAccept),
 				Action:  ReturnAction{},
 				Comment: []string{"Return on verdict"},
 			})
@@ -336,10 +340,12 @@ func (r *DefaultRuleRenderer) PolicyGroupToIpfwChains(group *PolicyGroup) []*Cha
 		} else {
 			// We're not the first rule in a block, only jump to this policy if
 			// the previous policy didn't set a mark bit.
-			match = Match().Tagged(r.IpfwTagPass | r.IpfwTagAccept)
+			// 本家: MarkClear(Pass | Accept) = Pass も Accept もない（AND）
+			match = Match().NotTaggedAnyOf(r.IpfwTagPass, r.IpfwTagAccept)
 		}
 
-		chainToJumpTo := PolicyChainName(
+		chainToJumpTo := PolicyChainNameForTable(
+			table,
 			polChainPrefix,
 			&proto.PolicyID{Name: polName},
 		)
@@ -349,7 +355,7 @@ func (r *DefaultRuleRenderer) PolicyGroupToIpfwChains(group *PolicyGroup) []*Cha
 		})
 	}
 	results := []*Chain{{
-		Name:  group.ChainName(),
+		Name:  group.ChainNameForTable(table),
 		Rules: rules,
 	}}
 	for _, v := range results {
@@ -396,27 +402,39 @@ func (r *DefaultRuleRenderer) endpointIpfwChain(
 		return result
 	}
 
-	if chainType != chainTypeUntracked {
-		// Tracked chain: install conntrack rules, which implement our stateful connections.
-		// This allows return traffic associated with a previously-permitted request.
-		rules = r.appendConntrackRules(rules, allowAction)
-	}
+	// 本家はここで conntrack のルール（ctstate RELATED,ESTABLISHED → ACCEPT）を置く。
+	// IPFW では、記録済みの接続の判定をエンドポイントのチェインではなく段階の入口で1回だけ行う
+	// （establishedCheckRule を参照）。同じ通過の中で同じ名前の check-state は1回しか検索されない
+	// （ip_fw_private.h の DYN_LOOKUP_NEEDED）ため、エンドポイントごとに置いても2つ目以降は働かない。
 
 	// First set up failsafes.
 	if failsafeChain != "" {
-		rules = append(rules, Rule{
-			Action: CallAction{Target: failsafeChain},
-		})
+		rules = append(rules,
+			Rule{
+				// failsafe のチェインはテーブルごとにテーブル名付きの名前で生成される
+				// （failsafeInChain / failsafeOutChain: cali-F-failsafe-in など）。
+				// 呼び出し元から渡される名前（ChainFailsafeIn など）にはテーブル名がないため、
+				// そのままでは生成済みのチェインに参照がつながらない。
+				Action: CallAction{Target: AddTableNameToChainName(table, failsafeChain)},
+			},
+			Rule{
+				// 本家の failsafe は ACCEPT で、その table の処理だけを（ポリシーを評価せずに）終える。
+				// IPFW では failsafe のチェインが Failsafe の tag を付けて戻るので、ここで続けて戻る。
+				// 呼び出し元の段階（raw / mangle / filter）が Failsafe の tag を見てその段階を終え、
+				// tag を消す（failsafeEndRule / failsafeRecordRule）。Accept の tag は付けないため、
+				// 後続の段階の許可（acceptAlreadyAccepted など）には持ち越さない。
+				Match:   Match().Tagged(r.IpfwTagFailsafe),
+				Action:  ReturnAction{},
+				Comment: []string{"Return if failsafe allowed"},
+			},
+		)
 	}
 
 	// Start by ensuring that the policy result bits are clear.  Policy chains
 	// set one of the bits to return their result (or leave the bits unset if
 	// there's no match).
-	rules = append(rules, Rule{
-		Action: TagAction{
-			TagNumber: r.IpfwTagAccept | r.IpfwTagPass,
-		},
-	})
+	// 本家: ClearMarkAction{Accept | Pass}。Accept と Pass をそれぞれ消し、ほかの tag は変えない。
+	rules = append(rules, untagRules(r.IpfwTagAccept, r.IpfwTagPass)...)
 
 	if len(policyGroups) > 0 {
 		// Then, jump to each policy (or group) in turn.
@@ -425,20 +443,22 @@ func (r *DefaultRuleRenderer) endpointIpfwChain(
 			if polGroup.ShouldBeInlined() {
 				// Group is too small to have its own chain.
 				for _, p := range polGroup.PolicyNames {
-					chainsToJumpTo = append(chainsToJumpTo, PolicyChainName(
+					chainsToJumpTo = append(chainsToJumpTo, PolicyChainNameForTable(
+						table,
 						policyPrefix,
 						&proto.PolicyID{Name: p},
 					))
 				}
 			} else {
 				// Group needs its own chain.
-				chainsToJumpTo = []string{polGroup.ChainName()}
+				chainsToJumpTo = []string{polGroup.ChainNameForTable(table)}
 			}
 
 			for _, chainToJumpTo := range chainsToJumpTo {
 				// If a previous policy/group didn't set the "pass" mark, jump to the policy.
+				// 本家: MarkClear(Pass) = Pass がない
 				rules = append(rules, Rule{
-					Match:  Match().Tagged(r.IpfwTagPass),
+					Match:  Match().NotTagged(r.IpfwTagPass),
 					Action: CallAction{Target: chainToJumpTo},
 				})
 				// If policy marked packet as accepted, it returns, setting the accept
@@ -452,11 +472,8 @@ func (r *DefaultRuleRenderer) endpointIpfwChain(
 				}
 				// If accept bit is set, return from this chain.  We don't immediately
 				// accept because there may be other policy still to apply.
-				rules = append(rules, Rule{
-					Match:   Match().Tagged(r.IpfwTagAccept),
-					Action:  ReturnAction{},
-					Comment: []string{"Return if policy accepted"},
-				})
+				rules = append(rules, r.acceptReturnRule(chainType,
+					Match().Tagged(r.IpfwTagAccept), "Return if policy accepted"))
 			}
 		}
 
@@ -466,8 +483,9 @@ func (r *DefaultRuleRenderer) endpointIpfwChain(
 			//
 			// For untracked and pre-DNAT rules, we don't do that because there may be
 			// normal rules still to be applied to the packet in the filter table.
+			// 本家: MarkClear(Pass) = どのポリシーも Pass を付けなかった
 			rules = append(rules, Rule{
-				Match:   Match().Tagged(r.IpfwTagPass),
+				Match:   Match().NotTagged(r.IpfwTagPass),
 				Action:  r.IpfwFilterDenyAction(),
 				Comment: []string{fmt.Sprintf("%s if no policies passed packet", r.IpfwFilterDenyAction())},
 			})
@@ -480,25 +498,20 @@ func (r *DefaultRuleRenderer) endpointIpfwChain(
 			Action:  TagAction{TagNumber: r.IpfwTagAccept},
 			Comment: []string{"Allow forwarded traffic by default"},
 		})
-		rules = append(rules, Rule{
-			Action:  ReturnAction{},
-			Comment: []string{"Return for accepted forward traffic"},
-		})
+		rules = append(rules, r.acceptReturnRule(chainType,
+			Match(), "Return for accepted forward traffic"))
 	}
 
 	if chainType == chainTypeNormal {
 		// Then, jump to each profile in turn.
 		for _, profileID := range profileIds {
-			profChainName := ProfileChainName(profilePrefix, &proto.ProfileID{Name: profileID})
+			profChainName := ProfileChainNameForTable(table, profilePrefix, &proto.ProfileID{Name: profileID})
 			rules = append(rules,
 				Rule{Action: CallAction{Target: profChainName}},
 				// If policy marked packet as accepted, it returns, setting the
 				// accept mark bit.  If that is set, return from this chain.
-				Rule{
-					Match:   Match().Tagged(r.IpfwTagAccept),
-					Action:  ReturnAction{},
-					Comment: []string{"Return if profile accepted"},
-				})
+				r.acceptReturnRule(chainType,
+					Match().Tagged(r.IpfwTagAccept), "Return if profile accepted"))
 		}
 
 		// When rendering normal rules, if no profile marked the packet as accepted, drop
@@ -525,33 +538,18 @@ func (r *DefaultRuleRenderer) endpointIpfwChain(
 	return result
 }
 
-func (r *DefaultRuleRenderer) appendConntrackRules(rules []Rule, allowAction Action) []Rule {
-	// Allow return packets for established connections.
-	if allowAction != (AllowAction{}) {
-		// If we've been asked to return instead of accept the packet immediately,
-		// make sure we flag the packet as allowed.
-		rules = append(rules,
-			Rule{
-				Match:  Match().ConntrackState("established"),
-				Action: TagAction{TagNumber: r.IpfwTagAccept},
-			},
-		)
+// acceptReturnRule は、match（Accept の tag が付いている）に一致したら呼び出し元へ戻るルールを返す。
+//
+// ここでは接続の状態を記録しない。途中のポリシー（pre-DNAT、片方のエンドポイントなど）で許可した
+// 時点で記録すると、後続の段階（ワークロードの ingress など）を評価する前に記録済みとなり、
+// 以後の通信が check-state で後続のポリシーを飛ばしてしまうため。状態の記録は、その段階の検査を
+// すべて通過した位置（filter の INPUT / OUTPUT / FORWARD 相当の最後）だけで行う（recordStateRule）。
+func (r *DefaultRuleRenderer) acceptReturnRule(chainType endpointChainType, match MatchCriteria, comment string) Rule {
+	return Rule{
+		Match:   match,
+		Action:  ReturnAction{},
+		Comment: []string{comment},
 	}
-	rules = append(rules,
-		Rule{
-			Match:  Match().ConntrackState("established"),
-			Action: allowAction,
-		},
-	)
-	if !r.Config.DisableConntrackInvalid {
-		// Drop packets that aren't either a valid handshake or part of an established
-		// connection.
-		rules = append(rules, Rule{
-			Match:  Match().ConntrackState("setup keep-state"),
-			Action: r.IpfwFilterDenyAction(),
-		})
-	}
-	return rules
 }
 
 // TODO: table追加
@@ -625,6 +623,12 @@ func (g *PolicyGroup) ChainName() string {
 		return PolicyGroupInboundPrefix + g.UniqueID()
 	}
 	return PolicyGroupOutboundPrefix + g.UniqueID()
+}
+
+// ChainNameForTable は、テーブル名付きのグループのチェイン名を返す（PolicyToIpfwChains を参照）。
+// ChainName() はテーブルに依存しない識別子として、参照数の管理に使い続ける。
+func (g *PolicyGroup) ChainNameForTable(table string) string {
+	return AddTableNameToChainName(table, g.ChainName())
 }
 
 func (g *PolicyGroup) ShouldBeInlined() bool {
