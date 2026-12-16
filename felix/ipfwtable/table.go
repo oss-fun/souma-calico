@@ -4,8 +4,6 @@ package ipfwtable
 
 import (
 	"regexp"
-	"os"
-	"os/exec"
 	"bufio"
 	"bytes"
 	"fmt"
@@ -18,13 +16,24 @@ import (
 	log "github.com/sirupsen/logrus"
 
 	"github.com/projectcalico/calico/felix/deltatracker"
+	"github.com/projectcalico/calico/felix/ip"
 	"github.com/projectcalico/calico/felix/logutils"
 	"github.com/projectcalico/calico/libcalico-go/lib/set"
 )
 
 const (
 	MaxIpfwTableDeletionsPerIteration = 1
-	RESTORE_FILE = "/tmp/ipfw_table_restore.sh"
+
+	// restoreScriptHeader はテーブルを更新するスクリプトの先頭。
+	// set -e により、ipfw のコマンドが失敗した行でスクリプトを止め、0 以外で終了させる。
+	// 以前は最後のコマンドの終了状態だけが返り、途中の追加・削除の失敗を見逃していた。
+	restoreScriptHeader = "set -e\n"
+
+	// maxRestoreOutputBytes は、スクリプトの出力（標準出力と標準エラー）を残す上限。
+	// ipfw は追加・削除のたびに 1 行（"added: 10.0.0.1/32 0" など）を出力するため、
+	// 大きな更新でも出力を溜め込まないよう末尾だけを残す。set -e で失敗した行で止まるため、
+	// 失敗の原因は出力の末尾にある。
+	maxRestoreOutputBytes = 64 * 1024
 )
 
 type dataplaneMetadata struct {
@@ -221,7 +230,12 @@ func (s *IpfwTable) RemoveMembers(setID string, removedMembers []string) {
 	s.updateDirtiness(setName)
 }
 
+// QueueResync は、次の ApplyUpdates() で実機のテーブルとの再同期を行わせる（Linux 版の
+// IPSets.QueueResync() と同じ）。IpfwTableRefreshInterval ごとに、本体のループから
+// ApplyUpdates() のゴルーチンを起動する前に呼ばれるため、resyncRequired と競合しない。
 func (s *IpfwTable) QueueResync() {
+	s.logCxt.Debug("Asked to resync with the dataplane on next update.")
+	s.resyncRequired = true
 }
 
 func (s *IpfwTable) GetIPFamily() IPFamily {
@@ -417,15 +431,61 @@ func (s *IpfwTable) CalicoIpfwTable() ([]string, error) {
 	return ipfwTable, nil
 }
 
-// ipfw table NAME list の出力例:
+// ipfw の table list は、全テーブルと個別のテーブルで出力の形式が違う。
+//
+// ipfw table all list（CalicoIpfwTable() で使う）は、テーブルごとに見出し行を出力する:
 //
 //	--- table(cali40s.xxxx), set(0) ---
 //	10.0.0.1/32 0
 //	10.0.0.2/32 0
 //
-// Linux の ipset list と違い Name:/Type:/Header:/Members: 行は無く、
-// 見出し行の直後に「キー 値」の行がそのまま並ぶ。型や maxelem も出力されない。
+// ipfw table NAME list（resyncIpfwTable() で使う）は、見出し行を出力せず、
+// 「キー 値」の行だけを出力する（FreeBSD 14 の実機で確認）:
+//
+//	10.0.0.1/32 0
+//	10.0.0.2/32 0
+//
+// どちらも Linux の ipset list と違い Name:/Type:/Header:/Members: 行は無く、型や maxelem も出力されない。
 var ipfwTableListHeaderRegexp = regexp.MustCompile(`^--- table\(([^)]+)\),`)
+
+// parseIpfwTableEntry は 'ipfw table NAME list' の 1 行（キーと値の 2 語）から、
+// テーブルの型に応じて正規化したメンバーを返す。
+// addr 型のテーブルは、ホストアドレスも接頭辞長付き（192.168.0.1/32）で出力する。
+// 想定しない形式の行はエラーにする（空のテーブルとして扱わない）。
+func parseIpfwTableEntry(ipfwTableType IpfwTableType, line string) (IpfwTableMember, error) {
+	fields := strings.Fields(line)
+	if len(fields) != 2 {
+		return nil, fmt.Errorf("expected 2 fields (key and value), got %d", len(fields))
+	}
+	key := fields[0]
+	switch ipfwTableType {
+	case IpfwTableTypeIP:
+		cidr, err := ip.ParseCIDROrIP(key)
+		if err != nil {
+			return nil, fmt.Errorf("invalid IP address %q: %w", key, err)
+		}
+		fullLength := uint8(32)
+		if cidr.Version() == 6 {
+			fullLength = 128
+		}
+		if cidr.Prefix() != fullLength {
+			// ip 型のテーブルに Felix はホストアドレスしか入れない。それ以外の接頭辞長の
+			// エントリ（手動で追加されたものなど）はホストアドレスに丸めず、そのままの
+			// キーで記録する。どの要求メンバーとも一致しないので削除される。
+			return rawIpfwTableMember(key), nil
+		}
+		return ipfwTableType.CanonicaliseMember(key), nil
+	case IpfwTableTypeNet:
+		if _, err := ip.ParseCIDROrIP(key); err != nil {
+			return nil, fmt.Errorf("invalid CIDR %q: %w", key, err)
+		}
+		return ipfwTableType.CanonicaliseMember(key), nil
+	case IpfwTableTypeIface, IpfwTableTypePort:
+		return ipfwTableType.CanonicaliseMember(key), nil
+	}
+	// 型不明のテーブル（Felix が把握していないテーブル）は生の文字列で記録し、同期時に掃除させる。
+	return rawIpfwTableMember(key), nil
+}
 
 func (s *IpfwTable) resyncIpfwTable(ipfwTableName string) error {
 	if ipfwTableName == "" {
@@ -463,7 +523,6 @@ func (s *IpfwTable) resyncIpfwTable(ipfwTableName string) error {
 
 	err := s.runIpfwTableList(ipfwTableName, func(scanner *bufio.Scanner) error {
 		return memberTracker.Dataplane().ReplaceFromIter(func(f func(k IpfwTableMember)) error {
-			inTable := false
 			for scanner.Scan() {
 				line := strings.TrimSpace(scanner.Text())
 				if debug {
@@ -472,30 +531,26 @@ func (s *IpfwTable) resyncIpfwTable(ipfwTableName string) error {
 				if line == "" {
 					continue
 				}
+				// 個別のテーブルの list は見出し行を出力しないので、見出しの有無にかかわらず
+				// すべての行をメンバーとして読む（以前は見出しの後だけを読んでいたため、
+				// 登録済みのメンバーをすべて読み飛ばし、テーブルを空と誤認していた）。
+				// 見出しがあれば、指定したテーブルの出力であることだけを確かめる。
 				if match := ipfwTableListHeaderRegexp.FindStringSubmatch(line); match != nil {
 					if match[1] != ipfwTableName {
 						return fmt.Errorf("unexpected table %q in 'ipfw table %v list' output",
 							match[1], ipfwTableName)
 					}
-					inTable = true
 					continue
 				}
-				if !inTable {
-					continue
-				}
-				// "10.0.0.1/32 0" の先頭フィールド(キー)がメンバー。後ろは value。
-				key := strings.Fields(line)[0]
-				var canonMember IpfwTableMember
-				if ipfwTableType.IsValid() {
-					canonMember = ipfwTableType.CanonicaliseMember(key)
-				} else {
-					// 型不明のテーブルは生文字列で記録し、同期時に掃除させる。
-					canonMember = rawIpfwTableMember(key)
+				canonMember, err := parseIpfwTableEntry(ipfwTableType, line)
+				if err != nil {
+					return fmt.Errorf("unexpected line %q in 'ipfw table %v list' output: %w",
+						line, ipfwTableName, err)
 				}
 				if debug {
 					logCxt.WithFields(log.Fields{
-						"member": key,
-						"canon":  canonMember,
+						"line":  line,
+						"canon": canonMember,
 					}).Debug("Found member in dataplane")
 				}
 				f(canonMember)
@@ -639,22 +694,19 @@ func (s *IpfwTable) tryUpdates() error {
 	s.opReporter.RecordOperation(fmt.Sprint("update-ipfw-table-", s.IPVersionConfig.Family.Version()))
 
 	countNumIpfwTableCalls.Inc()
-	file, err := os.OpenFile(RESTORE_FILE, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0755)
-	if err != nil {
- 		s.logCxt.WithError(err).Error("Failed to open file for writing ipfw restore input.")  
-		return err
-	}
 
-	_, shErr := file.Write([]byte("#!/bin/sh\n"))
+	// スクリプトは restoreInCopy に組み立て、そのまま sh の標準入力に渡す（runRestoreScript）。
+	// 前回までのコマンドが残らないよう、毎回空にしてから書く。以前は初期化しておらず、
+	// 失敗時のログ（input）に過去のすべてのコマンドが溜まり続けていた。
+	s.restoreInCopy.Reset()
+	s.restoreInCopy.WriteString(restoreScriptHeader)
 
-	stdin := io.MultiWriter(&s.restoreInCopy, file)
-	
 	var writeErr error
 	for _, setName := range dirtyIpfwTable {
 		if log.IsLevelEnabled(log.DebugLevel) {
 			log.WithField("setName", setName).Debug("Writing updates to IP set.")
 		}
-		writeErr = s.writeUpdates(setName, stdin)
+		writeErr = s.writeUpdates(setName, &s.restoreInCopy)
 		if writeErr != nil {
 			break
 		}
@@ -666,23 +718,73 @@ func (s *IpfwTable) tryUpdates() error {
 			log.WithField("setName", setName).Warn("No desired metadata found; skipping Set()")
 		}
 	}
+	if writeErr != nil {
+		// 途中までしか書けていないスクリプトは実行しない。呼び出し元が再同期してやり直す。
+		s.logCxt.WithError(writeErr).WithField("input", s.restoreInCopy.String()).Warning(
+			"Failed to write ipfw table updates, IP sets may be out-of-sync.")
+		return fmt.Errorf("failed to write ipfw table updates: %w", writeErr)
+	}
 
-	file.Close()
-	cmdErr := exec.Command(RESTORE_FILE).Run()
-
-	if err = firstNonNilErr(shErr, writeErr, cmdErr); err != nil {
+	output, cmdErr := s.runRestoreScript(s.restoreInCopy.Bytes())
+	if cmdErr != nil {
+		// set -e で、失敗したコマンドより前の変更だけが反映されている。呼び出し元
+		// （ApplyUpdates）が resyncRequired を立て、実機の状態を読み直してから
+		// 未反映の差分だけをやり直す。
 		s.logCxt.WithFields(log.Fields{
-			"shErr":      shErr,
-			"writeErr":   writeErr,
-			"cmdErr":     cmdErr,
-			"input":      s.restoreInCopy.String(),
+			"cmdErr": cmdErr,
+			"output": output,
+			"input":  s.restoreInCopy.String(),
 		}).Warning("Failed to complete ipfw restore, IP sets may be out-of-sync.")
-		return fmt.Errorf("failed to write one or more Ipfw: %v", err)
+		return fmt.Errorf("failed to apply ipfw table updates: %w", cmdErr)
 	}
 
 	s.ipfwTableWithDirtyMembers.Clear()
 
 	return nil
+}
+
+// runRestoreScript は、テーブルを更新するスクリプトを sh の標準入力に渡して実行し、
+// 出力（標準出力と標準エラーを合わせたもの）の末尾を返す。
+// 以前は /tmp の固定のパスにスクリプトを書いて実行していた。root で動く Felix が
+// 誰でも書ける場所の決まった名前のファイルを開くと、シンボリックリンクや他人が作った
+// ファイルに差し替えられ得る。また、IpfwTable はアドレスファミリーごとに別のゴルーチンで
+// 更新されるため、IPv6 のテーブルを使うと同じファイルを奪い合う。そのため、ファイルを使わない。
+func (s *IpfwTable) runRestoreScript(script []byte) (string, error) {
+	cmd := s.newCmd("/bin/sh", "-s")
+	cmd.SetStdin(bytes.NewReader(script))
+	// 標準出力と標準エラーに同じ Writer を渡すと、os/exec は 1 本のパイプにまとめるので、
+	// 出力の順序が保たれ、Write が並行して呼ばれることもない。
+	output := &tailBuffer{max: maxRestoreOutputBytes}
+	cmd.SetStdout(output)
+	cmd.SetStderr(output)
+	if err := cmd.Start(); err != nil {
+		return "", err
+	}
+	err := cmd.Wait()
+	return output.String(), err
+}
+
+// tailBuffer は、書き込まれた内容のうち末尾の max バイトだけを残す io.Writer。
+type tailBuffer struct {
+	max     int
+	written int
+	buf     []byte
+}
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	t.written += len(p)
+	t.buf = append(t.buf, p...)
+	if over := len(t.buf) - t.max; over > 0 {
+		t.buf = append(t.buf[:0], t.buf[over:]...)
+	}
+	return len(p), nil
+}
+
+func (t *tailBuffer) String() string {
+	if omitted := t.written - len(t.buf); omitted > 0 {
+		return fmt.Sprintf("(first %d bytes omitted)\n%s", omitted, t.buf)
+	}
+	return string(t.buf)
 }
 
 func (s *IpfwTable) writeUpdates(setName string, w io.Writer) (err error) {
@@ -873,15 +975,6 @@ func (s *IpfwTable) dumpIpfwTableToLog() {
 			continue
 		}
 	}
-}
-
-func firstNonNilErr(errs ...error) error {
-	for _, err := range errs {
-		if err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func (s *IpfwTable) updateDirtiness(name string) {
